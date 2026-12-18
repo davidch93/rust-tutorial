@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::CONNECTION;
+use axum::http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -221,7 +221,7 @@ pub fn app(store: Store) -> Router {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
     /// How long a client gets to send the complete headers of a request, counted from its first byte (from the
-    /// connection for the first request).
+    /// connection for the first request, from the end of the previous response for a request that was read ahead).
     pub headers: Duration,
     /// How long a client gets to send the complete body of a request, counted from its headers.
     pub body: Duration,
@@ -239,7 +239,7 @@ impl Default for Timeouts {
     }
 }
 
-/// What a connection is doing, and when it has to be closed if it keeps doing it.
+/// What a connection is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Waiting for the first byte of a request.
@@ -250,15 +250,85 @@ enum Phase {
     Active,
 }
 
+/// What the limits of a connection need to know. The connection is closed when `deadline` passes.
 #[derive(Debug, Clone, Copy)]
 struct ConnState {
     phase: Phase,
     deadline: Option<tokio::time::Instant>,
+    /// How many bytes were read from the connection so far.
+    read: u64,
+    /// Where the headers of the current request end, once they have been read.
+    head_end: Option<u64>,
+    /// How much of the `\r\n\r\n` that ends headers was seen at the end of the bytes read.
+    head_scan: u8,
+    /// Whether to look for the end of the headers of the next request. Not when some of its bytes were read already.
+    scanning: bool,
+    /// Where the current request ends, when that is known.
+    request_end: Option<u64>,
+    /// The response is done, and the limit in `after_flush` starts once it is flushed to the client.
+    flush_pending: bool,
+    after_flush: Duration,
+}
+
+impl ConnState {
+    fn new(headers: Duration) -> ConnState {
+        ConnState {
+            phase: Phase::Headers,
+            deadline: Some(tokio::time::Instant::now() + headers),
+            read: 0,
+            head_end: None,
+            head_scan: 0,
+            scanning: true,
+            request_end: None,
+            flush_pending: false,
+            after_flush: headers,
+        }
+    }
+
+    /// Counts the bytes just read, and finds the end of the headers in them.
+    fn bytes_read(&mut self, bytes: &[u8]) {
+        let start = self.read;
+        self.read += bytes.len() as u64;
+        if !self.scanning || self.head_end.is_some() {
+            return;
+        }
+        const END: &[u8] = b"\r\n\r\n";
+        for (i, byte) in bytes.iter().enumerate() {
+            self.head_scan = if *byte == END[self.head_scan as usize] {
+                self.head_scan + 1
+            } else {
+                u8::from(*byte == b'\r')
+            };
+            if self.head_scan as usize == END.len() {
+                self.head_end = Some(start + i as u64 + 1);
+                return;
+            }
+        }
+    }
+
+    /// The response is written: waits for the next request, or for the rest of one that was read already.
+    fn response_done(&mut self, headers: Duration, idle: Duration) {
+        let leftover = self.request_end.is_some_and(|end| self.read > end);
+        self.phase = if leftover {
+            Phase::Headers
+        } else {
+            Phase::Idle
+        };
+        self.after_flush = if leftover { headers } else { idle };
+        self.deadline = None;
+        self.flush_pending = true;
+        self.head_end = None;
+        self.head_scan = 0;
+        // Without knowing where this request ended, or with the next one half read, the bytes of the next request
+        // can't be told from the rest.
+        self.scanning = self.request_end.is_some() && !leftover;
+        self.request_end = None;
+    }
 }
 
 type SharedState = Arc<watch::Sender<ConnState>>;
 
-/// A connection that tells its `SharedState` when a request starts to arrive.
+/// A connection that tells its `SharedState` about the bytes read and the flushes.
 struct TimedIo {
     inner: TcpStream,
     state: SharedState,
@@ -276,13 +346,12 @@ impl AsyncRead for TimedIo {
         if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             let deadline = tokio::time::Instant::now() + self.headers;
             self.state.send_if_modified(|state| {
+                state.bytes_read(&buf.filled()[before..]);
                 if state.phase != Phase::Idle {
                     return false;
                 }
-                *state = ConnState {
-                    phase: Phase::Headers,
-                    deadline: Some(deadline),
-                };
+                state.phase = Phase::Headers;
+                state.deadline = Some(deadline);
                 true
             });
         }
@@ -300,7 +369,21 @@ impl AsyncWrite for TimedIo {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            self.state.send_if_modified(|state| {
+                if !state.flush_pending {
+                    return false;
+                }
+                state.flush_pending = false;
+                if state.deadline.is_some() {
+                    return false;
+                }
+                state.deadline = Some(tokio::time::Instant::now() + state.after_flush);
+                true
+            });
+        }
+        poll
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -338,11 +421,11 @@ impl http_body::Body for TrackedBody {
     }
 }
 
-/// A response body that puts the connection back to idle once hyper is done with it.
+/// A response body that sets the connection waiting for its next request once hyper is done with it.
 struct IdleOnDrop {
     inner: Body,
     state: SharedState,
-    idle: Duration,
+    timeouts: Timeouts,
 }
 
 impl http_body::Body for IdleOnDrop {
@@ -367,11 +450,9 @@ impl http_body::Body for IdleOnDrop {
 
 impl Drop for IdleOnDrop {
     fn drop(&mut self) {
-        let deadline = tokio::time::Instant::now() + self.idle;
-        self.state.send_replace(ConnState {
-            phase: Phase::Idle,
-            deadline: Some(deadline),
-        });
+        let Timeouts { headers, idle, .. } = self.timeouts;
+        self.state
+            .send_modify(|state| state.response_done(headers, idle));
     }
 }
 
@@ -382,9 +463,18 @@ async fn handle(
     timeouts: Timeouts,
     request: hyper::Request<Incoming>,
 ) -> Result<Response, Infallible> {
-    state.send_replace(ConnState {
-        phase: Phase::Active,
-        deadline: None,
+    let length = match (
+        request.headers().get(TRANSFER_ENCODING),
+        request.headers().get(CONTENT_LENGTH),
+    ) {
+        (Some(_), _) => None,
+        (None, Some(value)) => value.to_str().ok().and_then(|v| v.parse::<u64>().ok()),
+        (None, None) => Some(0),
+    };
+    state.send_modify(|state| {
+        state.phase = Phase::Active;
+        state.deadline = None;
+        state.request_end = state.head_end.zip(length).map(|(head, body)| head + body);
     });
     let start = Instant::now();
     let method = request.method().clone();
@@ -416,7 +506,7 @@ async fn handle(
         Body::new(IdleOnDrop {
             inner: body,
             state,
-            idle: timeouts.idle,
+            timeouts,
         })
     });
     Ok(response)
@@ -430,10 +520,7 @@ fn serve_connection(
     timeouts: Timeouts,
     graceful: &GracefulShutdown,
 ) -> impl Future<Output = ()> + Send + use<> {
-    let (sender, mut changes) = watch::channel(ConnState {
-        phase: Phase::Headers,
-        deadline: Some(tokio::time::Instant::now() + timeouts.headers),
-    });
+    let (sender, mut changes) = watch::channel(ConnState::new(timeouts.headers));
     let state: SharedState = Arc::new(sender);
     let io = TokioIo::new(TimedIo {
         inner: stream,
@@ -622,16 +709,20 @@ mod tests {
     }
 
     async fn start(timeouts: Timeouts) -> Running {
+        start_with(Store::default(), Duration::from_secs(10), timeouts).await
+    }
+
+    async fn start_with(store: Store, grace: Duration, timeouts: Timeouts) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve(
             listener,
-            app(Store::default()),
+            app(store),
             async {
                 let _ = rx.await;
             },
-            Duration::from_secs(10),
+            grace,
             timeouts,
         ));
         Running { addr, stop, server }
@@ -640,25 +731,24 @@ mod tests {
     /// Reads one response with a `Content-Length` body.
     async fn read_response(stream: &mut TcpStream) -> String {
         let mut bytes = Vec::new();
+        let mut total = None;
         loop {
-            let mut chunk = [0; 1024];
+            let mut chunk = vec![0; 64 * 1024];
             let n = stream.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "closed before a whole response: {bytes:?}");
+            assert!(n > 0, "closed before a whole response");
             bytes.extend_from_slice(&chunk[..n]);
-            let text = String::from_utf8_lossy(&bytes).to_string();
-            if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                let length = head
+            if total.is_none()
+                && let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let head = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                let length: usize = head
                     .lines()
-                    .find_map(|line| {
-                        line.to_lowercase()
-                            .strip_prefix("content-length: ")?
-                            .parse()
-                            .ok()
-                    })
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
                     .unwrap_or(0);
-                if body.len() >= length {
-                    return text;
-                }
+                total = Some(end + 4 + length);
+            }
+            if total.is_some_and(|total| bytes.len() >= total) {
+                return String::from_utf8_lossy(&bytes).to_string();
             }
         }
     }
@@ -776,5 +866,77 @@ mod tests {
         result.unwrap().unwrap();
         let (rest, _) = closed_after(&mut stream).await;
         assert_eq!(rest, "");
+    }
+
+    #[tokio::test]
+    async fn a_next_request_read_ahead_gets_the_header_limit() {
+        let server = start(SHORT).await;
+        let mut stream = TcpStream::connect(server.addr).await.unwrap();
+        // A whole request and the start of the next one, in one write.
+        let both = [GET, b"GET /people HTTP/1.1\r\n"].concat();
+        stream.write_all(&both).await.unwrap();
+        assert!(read_response(&mut stream).await.starts_with("HTTP/1.1 200"));
+        let (rest, elapsed) = closed_after(&mut stream).await;
+        assert_eq!(rest, "");
+        assert!(elapsed < SHORT.idle, "{elapsed:?}");
+        assert_close_to(elapsed, SHORT.headers);
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_is_not_cut_off_as_idle() {
+        let mut big = person("1", "", "Doe");
+        big.firstname = "x".repeat(16 << 20);
+        let server = start_with(Store::with(vec![big]), Duration::from_secs(10), SHORT).await;
+        let mut stream = TcpStream::connect(server.addr).await.unwrap();
+        stream.write_all(GET).await.unwrap();
+        // Longer than the idle limit, with most of the response unread.
+        tokio::time::sleep(SHORT.idle + SHORT.headers).await;
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.len() > 16 << 20);
+    }
+
+    #[tokio::test]
+    async fn requests_in_flight_finish_on_shutdown() {
+        let timeouts = Timeouts {
+            body: Duration::from_secs(5),
+            ..SHORT
+        };
+        let server = start(timeouts).await;
+        let mut stream = TcpStream::connect(server.addr).await.unwrap();
+        let body = br#"{"id":"8"}"#;
+        let head = format!(
+            "POST /people HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body[..4]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server.stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!server.server.is_finished());
+        stream.write_all(&body[4..]).await.unwrap();
+        assert!(read_response(&mut stream).await.starts_with("HTTP/1.1 201"));
+        server.server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_gives_up_on_requests_in_flight_after_the_grace() {
+        let timeouts = Timeouts {
+            body: Duration::from_secs(5),
+            ..SHORT
+        };
+        let server = start_with(Store::default(), Duration::from_millis(300), timeouts).await;
+        let mut stream = TcpStream::connect(server.addr).await.unwrap();
+        stream
+            .write_all(b"POST /people HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server.stop.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), server.server)
+            .await
+            .expect("the shutdown ignored the grace");
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

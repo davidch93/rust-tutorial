@@ -67,3 +67,4 @@ Actions). Downloads stay in the `tutorial-cache` Docker volume.
 
 ```sh
 ./check
+```
