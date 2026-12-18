@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
+use axum::http::header::{self, CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -30,7 +30,10 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 /// The largest request body `POST /people` accepts.
-pub const MAX_BODY_BYTES: usize = 1 << 20;
+pub const MAX_BODY_BYTES: usize = 8 << 10;
+
+/// The most people the store holds, so POSTs cannot fill the memory.
+pub const MAX_PEOPLE: usize = 1000;
 
 /// How long requests in flight get to finish on shutdown.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -53,6 +56,13 @@ pub struct Person {
     pub lastname: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
+}
+
+/// Why `Store::create` refused a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateError {
+    Duplicate,
+    Full,
 }
 
 /// The people, shared between requests.
@@ -114,14 +124,17 @@ impl Store {
             .collect()
     }
 
-    /// Returns false when a person with the same ID already exists.
-    pub fn create(&self, person: Person) -> bool {
+    /// Fails when a person with the same ID already exists or the store is full.
+    pub fn create(&self, person: Person) -> Result<(), CreateError> {
         let mut people = self.people.write().unwrap();
         if people.iter().any(|p| p.id == person.id) {
-            return false;
+            return Err(CreateError::Duplicate);
+        }
+        if people.len() >= MAX_PEOPLE {
+            return Err(CreateError::Full);
         }
         people.push(person);
-        true
+        Ok(())
     }
 
     /// Returns false when no person has that ID.
@@ -174,10 +187,11 @@ async fn create_person(State(store): State<Store>, body: Bytes) -> Response {
     if person.id.is_empty() {
         return error(StatusCode::BAD_REQUEST, "id is required");
     }
-    if !store.create(person.clone()) {
-        return error(StatusCode::CONFLICT, "person already exists");
+    match store.create(person.clone()) {
+        Ok(()) => (StatusCode::CREATED, Json(person)).into_response(),
+        Err(CreateError::Duplicate) => error(StatusCode::CONFLICT, "person already exists"),
+        Err(CreateError::Full) => error(StatusCode::INSUFFICIENT_STORAGE, "store is full"),
     }
-    (StatusCode::CREATED, Json(person)).into_response()
 }
 
 async fn delete_person(State(store): State<Store>, Path(id): Path<String>) -> Response {
@@ -206,12 +220,44 @@ fn log_request(method: &Method, path: &str, status: StatusCode, start: Instant) 
     );
 }
 
-/// All routes, on top of `store`.
-pub fn app(store: Store) -> Router {
+/// Compares without stopping at the first difference, so timing does not leak the token.
+fn same_token(given: &[u8], expected: &[u8]) -> bool {
+    let mut diff = given.len() ^ expected.len();
+    for (i, byte) in expected.iter().enumerate() {
+        diff |= usize::from(byte ^ given.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
+/// Rejects requests that do not carry `Authorization: Bearer <token>`.
+async fn require_token(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    match given {
+        Some(given) if same_token(given.as_bytes(), token.as_bytes()) => next.run(request).await,
+        _ => {
+            let mut response = error(StatusCode::UNAUTHORIZED, "missing or wrong token");
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            response
+        }
+    }
+}
+
+/// All routes, on top of `store`. Every request needs `Authorization: Bearer <token>`.
+pub fn app(store: Store, token: &str) -> Router {
     Router::new()
         .route("/people", get(get_people).post(create_person))
         .route("/people/{id}", get(get_person).delete(delete_person))
         .route("/find-people", get(find_people))
+        .layer(middleware::from_fn_with_state(
+            Arc::<str>::from(token),
+            require_token,
+        ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(log_requests))
         .with_state(store)
@@ -646,9 +692,34 @@ mod tests {
     #[test]
     fn create_rejects_a_duplicate_id() {
         let store = Store::default();
-        assert!(store.create(person("4", "Jane", "Roe")));
-        assert!(!store.create(person("4", "Other", "Roe")));
+        assert_eq!(store.create(person("4", "Jane", "Roe")), Ok(()));
+        assert_eq!(
+            store.create(person("4", "Other", "Roe")),
+            Err(CreateError::Duplicate)
+        );
         assert_eq!(store.all().len(), 4);
+    }
+
+    #[test]
+    fn create_refuses_people_once_the_store_is_full() {
+        let store = Store::with(Vec::new());
+        for i in 0..MAX_PEOPLE {
+            assert_eq!(store.create(person(&i.to_string(), "A", "B")), Ok(()));
+        }
+        assert_eq!(
+            store.create(person("extra", "A", "B")),
+            Err(CreateError::Full)
+        );
+        assert_eq!(store.all().len(), MAX_PEOPLE);
+    }
+
+    #[test]
+    fn same_token_needs_an_exact_match() {
+        assert!(same_token(b"secret", b"secret"));
+        assert!(!same_token(b"secre", b"secret"));
+        assert!(!same_token(b"secrets", b"secret"));
+        assert!(!same_token(b"Secret", b"secret"));
+        assert!(!same_token(b"", b"secret"));
     }
 
     #[test]
@@ -668,7 +739,7 @@ mod tests {
     async fn get_status(addr: std::net::SocketAddr) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
-            .write_all(b"GET /people/1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .write_all(b"GET /people/1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut response = String::new();
@@ -683,7 +754,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve(
             listener,
-            app(Store::default()),
+            app(Store::default(), "t"),
             async {
                 let _ = rx.await;
             },
@@ -718,7 +789,7 @@ mod tests {
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve(
             listener,
-            app(store),
+            app(store, "t"),
             async {
                 let _ = rx.await;
             },
@@ -769,7 +840,7 @@ mod tests {
         assert!(elapsed < limit + Duration::from_millis(400), "{elapsed:?}");
     }
 
-    const GET: &[u8] = b"GET /people/1 HTTP/1.1\r\nHost: x\r\n\r\n";
+    const GET: &[u8] = b"GET /people/1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\n\r\n";
 
     #[tokio::test]
     async fn a_client_that_sends_nothing_is_closed_after_the_header_limit() {
@@ -807,7 +878,7 @@ mod tests {
         let server = start(SHORT).await;
         let mut stream = TcpStream::connect(server.addr).await.unwrap();
         stream
-            .write_all(b"POST /people HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{\"id\"")
+            .write_all(b"POST /people HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nContent-Length: 50\r\n\r\n{\"id\"")
             .await
             .unwrap();
         let (rest, elapsed) = closed_after(&mut stream).await;
@@ -837,13 +908,14 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(pause).await;
-        stream.write_all(b"Host: x\r\n\r\n").await.unwrap();
+        stream
+            .write_all(b"Host: x\r\nAuthorization: Bearer t\r\n\r\n").await.unwrap();
         assert!(read_response(&mut stream).await.starts_with("HTTP/1.1 200"));
         // Waiting between requests, then a body in two parts.
         tokio::time::sleep(pause * 2).await;
         let body = br#"{"id":"7","firstname":"Slow"}"#;
         let head = format!(
-            "POST /people HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            "POST /people HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -906,7 +978,7 @@ mod tests {
         let mut stream = TcpStream::connect(server.addr).await.unwrap();
         let body = br#"{"id":"8"}"#;
         let head = format!(
-            "POST /people HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            "POST /people HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -929,7 +1001,7 @@ mod tests {
         let server = start_with(Store::default(), Duration::from_millis(300), timeouts).await;
         let mut stream = TcpStream::connect(server.addr).await.unwrap();
         stream
-            .write_all(b"POST /people HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{")
+            .write_all(b"POST /people HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nContent-Length: 50\r\n\r\n{")
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
