@@ -1,10 +1,11 @@
 #!/bin/sh
 # Checks formatting, runs clippy with warnings as errors and runs the tests on the pinned Rust in a container.
-# Downloads stay in the tutorial-cache volume.
+# Downloads stay in the tutorial-cache volume. The build stays in this checkout (target/check), so another
+# checkout's build can never stand in for this one.
 set -eu
 cd "$(dirname "$0")"
 exec docker run --rm -v "$PWD":/work -w /work -v tutorial-cache:/cache \
-  -e RUSTUP_HOME=/cache/rustup -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target \
+  -e RUSTUP_HOME=/cache/rustup -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/work/target/check \
   rust@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 \
   sh -euc '
     cargo fmt --check

@@ -2,7 +2,7 @@ use std::io;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let files: Vec<String> = std::env::args().skip(1).collect();
+    let files: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     match wordcount::run(
         &files,
         io::stdin().lock(),

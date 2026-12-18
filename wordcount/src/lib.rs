@@ -1,5 +1,6 @@
 //! Counting lines, words and bytes, like `wc`.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::AddAssign;
@@ -37,7 +38,8 @@ pub fn count(mut reader: impl Read) -> io::Result<Counts> {
             if byte == b'\n' {
                 counts.lines += 1;
             }
-            if byte.is_ascii_whitespace() {
+            // Like wc: space, tab, newline, vertical tab, form feed and carriage return.
+            if matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
                 in_word = false;
             } else if !in_word {
                 in_word = true;
@@ -61,29 +63,35 @@ pub fn format_line(counts: Counts, name: Option<&str>) -> String {
     line
 }
 
-/// Counts each file in `files`, or `stdin` when there are none, and writes the results to `out`.
+/// Counts each file in `files`, or `stdin` when there are none or the name is `-`, and writes the results to `out`.
 /// A file that can't be read is reported to `err` and the others are still counted.
 /// Returns the exit code: 0, or 1 if any file failed.
 pub fn run(
-    files: &[String],
-    stdin: impl Read,
+    files: &[OsString],
+    mut stdin: impl Read,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<i32> {
     if files.is_empty() {
-        writeln!(out, "{}", format_line(count(stdin)?, None))?;
+        writeln!(out, "{}", format_line(count(&mut stdin)?, None))?;
         return Ok(0);
     }
     let mut total = Counts::default();
     let mut code = 0;
     for name in files {
-        match File::open(name).and_then(count) {
+        let shown = name.to_string_lossy();
+        let result = if name == OsStr::new("-") {
+            count(&mut stdin)
+        } else {
+            File::open(name).and_then(count)
+        };
+        match result {
             Ok(counts) => {
-                writeln!(out, "{}", format_line(counts, Some(name)))?;
+                writeln!(out, "{}", format_line(counts, Some(&shown)))?;
                 total += counts;
             }
             Err(e) => {
-                writeln!(err, "wordcount: {name}: {e}")?;
+                writeln!(err, "wordcount: {shown}: {e}")?;
                 code = 1;
             }
         }
@@ -113,6 +121,22 @@ mod tests {
                 words: 4,
                 bytes: 25
             }
+        );
+    }
+
+    #[test]
+    fn vertical_tab_and_form_feed_break_words() {
+        assert_eq!(count(&b"a\x0Bb\x0Cc"[..]).unwrap().words, 3);
+    }
+
+    #[test]
+    fn dash_reads_stdin() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&[OsString::from("-")], &b"a b\n"[..], &mut out, &mut err).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "      1       2       4 -\n"
         );
     }
 
@@ -162,8 +186,8 @@ mod tests {
         let good = dir.join("good.txt");
         std::fs::write(&good, "x y\n").unwrap();
         let files = vec![
-            "/nonexistent/file".to_string(),
-            good.to_string_lossy().into_owned(),
+            OsString::from("/nonexistent/file"),
+            good.clone().into_os_string(),
         ];
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(&files, &b""[..], &mut out, &mut err).unwrap();
