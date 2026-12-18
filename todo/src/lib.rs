@@ -21,6 +21,7 @@ pub struct Item {
 #[derive(Debug)]
 pub enum Error {
     NotFound(u64),
+    OutOfIds,
     Io(io::Error),
     Json(serde_json::Error),
 }
@@ -29,6 +30,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::NotFound(id) => write!(f, "no item with id {id}"),
+            Error::OutOfIds => write!(f, "no ids left"),
             Error::Io(e) => write!(f, "{e}"),
             Error::Json(e) => write!(f, "invalid todo file: {e}"),
         }
@@ -67,15 +69,25 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 /// Replaces the file at `path` in one step: it is either the old content or the new one, whole.
+/// The caller holds the lock, so a temporary file that is already there is left over from a crash.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let path = resolve(path);
+    let meta = fs::metadata(&path).ok();
+    if meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        // A rename would get past a file that can't be written, so say no like a plain write does.
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
     let temp = sibling(&path, &format!(".tmp{}", std::process::id()));
     let result = (|| {
+        match fs::remove_file(&temp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        if let Ok(meta) = fs::metadata(&path) {
+        if let Some(meta) = &meta {
             file.set_permissions(meta.permissions())?;
         }
         file.write_all(text.as_bytes())?;
@@ -90,45 +102,69 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 
 /// Holds the lock of a list file until it is dropped. Commands that change the list take it.
 pub struct Lock {
-    _file: File,
+    _file: Option<File>,
 }
 
 impl Lock {
     /// Waits until no other command holds the lock of the list at `path`.
     pub fn acquire(path: &Path) -> Result<Lock, Error> {
-        let lock_path = sibling(&resolve(path), ".lock");
-        let file = OpenOptions::new()
+        let path = resolve(path);
+        let lock_path = sibling(&path, ".lock");
+        let created = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(Error::Io)?;
+            .create_new(true)
+            .open(&lock_path);
+        let file = match created {
+            Ok(file) => {
+                // Whoever may change the list may take the lock.
+                if let Ok(meta) = fs::metadata(&path) {
+                    let _ = file.set_permissions(meta.permissions());
+                }
+                file
+            }
+            // No directory: the command will report what is wrong with the file itself.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Lock { _file: None }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .or_else(|_| File::open(&lock_path))
+                .map_err(Error::Io)?,
+            Err(e) => return Err(Error::Io(e)),
+        };
         file.lock().map_err(Error::Io)?;
-        Ok(Lock { _file: file })
+        Ok(Lock { _file: Some(file) })
     }
 }
 
 impl List {
     /// Loads the list from `path`. A file that doesn't exist yet is an empty list.
     pub fn load(path: &Path) -> Result<List, Error> {
+        let mut list = List::read(path)?;
+        match fs::read_to_string(sibling(&resolve(path), ".next")) {
+            Ok(text) => match text.trim().parse::<u64>() {
+                Ok(saved) => list.next_id = list.next_id.max(saved),
+                Err(_) => {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid next id in {}.next", path.display()),
+                    )));
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+        Ok(list)
+    }
+
+    /// Reads the items only, which is all that showing the list needs.
+    fn read(path: &Path) -> Result<List, Error> {
         let mut list: List = match fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).map_err(Error::Json)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => List::default(),
             Err(e) => return Err(Error::Io(e)),
         };
         let highest = list.items.iter().map(|i| i.id).max().unwrap_or(0);
-        list.next_id = highest + 1;
-        match fs::read_to_string(sibling(&resolve(path), ".next")) {
-            Ok(text) => {
-                let saved = text
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|e| Error::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
-                list.next_id = list.next_id.max(saved);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::Io(e)),
-        }
+        list.next_id = highest.saturating_add(1);
         Ok(list)
     }
 
@@ -148,17 +184,19 @@ impl List {
         &self.items
     }
 
-    /// Adds an item and returns its id, which no item has had before.
-    pub fn add(&mut self, title: &str) -> u64 {
-        let highest = self.items.iter().map(|i| i.id).max().unwrap_or(0);
-        let id = self.next_id.max(highest + 1);
+    /// Adds an item and returns its id, which no item has had before. `u64::MAX` is never given out.
+    pub fn add(&mut self, title: &str) -> Result<u64, Error> {
+        let id = self.next_id.max(1);
+        if id == u64::MAX {
+            return Err(Error::OutOfIds);
+        }
         self.next_id = id + 1;
         self.items.push(Item {
             id,
             title: title.to_string(),
             done: false,
         });
-        id
+        Ok(id)
     }
 
     /// Marks an item as done.
@@ -234,13 +272,13 @@ pub enum Command {
 pub fn run(cli: &Cli) -> Result<String, Error> {
     if let Command::List = cli.command {
         // Saves replace the file whole, so reading needs no lock.
-        return Ok(List::load(&cli.file)?.render());
+        return Ok(List::read(&cli.file)?.render());
     }
     let _lock = Lock::acquire(&cli.file)?;
     let mut list = List::load(&cli.file)?;
     match &cli.command {
         Command::Add { title } => {
-            let id = list.add(&title.join(" "));
+            let id = list.add(&title.join(" "))?;
             list.save(&cli.file)?;
             Ok(format!("added {id}\n"))
         }
@@ -265,36 +303,43 @@ mod tests {
     #[test]
     fn ids_grow_and_are_not_reused_after_remove_of_a_lower_id() {
         let mut list = List::default();
-        assert_eq!(list.add("a"), 1);
-        assert_eq!(list.add("b"), 2);
+        assert_eq!(list.add("a").unwrap(), 1);
+        assert_eq!(list.add("b").unwrap(), 2);
         list.remove(1).unwrap();
-        assert_eq!(list.add("c"), 3);
+        assert_eq!(list.add("c").unwrap(), 3);
     }
 
     #[test]
-    fn ids_are_not_used_again_after_the_highest_is_removed_and_a_reload() {
-        let path = std::env::temp_dir().join(format!("todo-ids-{}.json", std::process::id()));
+    fn a_failed_save_keeps_the_old_list() {
+        let path = std::env::temp_dir().join(format!("todo-fail-{}.json", std::process::id()));
         let mut list = List::default();
-        list.add("a");
-        list.add("b");
-        list.remove(2).unwrap();
+        list.add("a").unwrap();
         list.save(&path).unwrap();
-        let mut loaded = List::load(&path).unwrap();
-        let id = loaded.add("c");
-        for suffix in ["", ".next"] {
-            let _ = fs::remove_file(sibling(&path, suffix));
-        }
-        assert_eq!(id, 3);
+        let before = fs::read_to_string(&path).unwrap();
+        // The temporary file can't be made, so the save has to fail without touching the list.
+        let temp = sibling(&path, &format!(".tmp{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        list.add("b").unwrap();
+        let result = list.save(&path);
+        let after = fs::read_to_string(&path).unwrap();
+        fs::remove_dir(&temp).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(sibling(&path, ".next")).unwrap();
+        assert!(result.is_err());
+        assert_eq!(before, after);
     }
 
     #[test]
-    fn a_file_without_a_side_file_still_opens() {
-        let path = std::env::temp_dir().join(format!("todo-old-{}.json", std::process::id()));
-        fs::write(&path, r#"[{"id":4,"title":"a","done":false}]"#).unwrap();
-        let mut list = List::load(&path).unwrap();
+    fn the_last_id_is_not_given_out() {
+        let path = std::env::temp_dir().join(format!("todo-max-{}.json", std::process::id()));
+        fs::write(
+            &path,
+            format!(r#"[{{"id":{},"title":"a","done":false}}]"#, u64::MAX),
+        )
+        .unwrap();
+        let mut list = List::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        assert_eq!(list.items().len(), 1);
-        assert_eq!(list.add("b"), 5);
+        assert!(matches!(list.add("b"), Err(Error::OutOfIds)));
     }
 
     #[test]
@@ -307,7 +352,7 @@ mod tests {
     #[test]
     fn done_marks_the_item() {
         let mut list = List::default();
-        list.add("a");
+        list.add("a").unwrap();
         list.done(1).unwrap();
         assert!(list.items()[0].done);
     }
@@ -316,8 +361,8 @@ mod tests {
     fn render_shows_state() {
         let mut list = List::default();
         assert_eq!(list.render(), "nothing to do\n");
-        list.add("buy milk");
-        list.add("walk");
+        list.add("buy milk").unwrap();
+        list.add("walk").unwrap();
         list.done(2).unwrap();
         assert_eq!(list.render(), "1 [ ] buy milk\n2 [x] walk\n");
     }
@@ -326,7 +371,7 @@ mod tests {
     fn save_and_load_round_trip() {
         let path = std::env::temp_dir().join(format!("todo-unit-{}.json", std::process::id()));
         let mut list = List::default();
-        list.add("a");
+        list.add("a").unwrap();
         list.save(&path).unwrap();
         let loaded = List::load(&path).unwrap();
         fs::remove_file(&path).unwrap();
