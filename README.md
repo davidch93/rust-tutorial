@@ -42,25 +42,27 @@ that is a symbolic link, next to the file it points to).
 ## rest-api
 
 The people API of `rest-api` in [go-tutorial](https://github.com/davidch93/go-tutorial), on `axum` and `tokio`, with
-the data in memory. It listens on `0.0.0.0:8000` by default.
+the data in memory. It listens on `127.0.0.1:8000` by default, so only this machine can reach it, and every request
+needs the token in `REST_API_TOKEN` as a Bearer token. Without the token the server does not start.
 
 ```sh
-cargo run -p rest-api
+REST_API_TOKEN=secret cargo run -p rest-api
 ```
 
 In another terminal:
 
 ```sh
-curl localhost:8000/people
-curl localhost:8000/people/1
-curl "localhost:8000/find-people?firstname=john&lastname=doe"
-curl -X POST localhost:8000/people -d '{"id":"4","firstname":"Jane","lastname":"Roe"}'
-curl -X DELETE localhost:8000/people/4
+auth="Authorization: Bearer secret"
+curl -H "$auth" localhost:8000/people
+curl -H "$auth" localhost:8000/people/1
+curl -H "$auth" "localhost:8000/find-people?firstname=john&lastname=doe"
+curl -H "$auth" -X POST localhost:8000/people -d '{"id":"4","firstname":"Jane","lastname":"Roe"}'
+curl -H "$auth" -X DELETE localhost:8000/people/4
 ```
 
-Use `--addr` to listen elsewhere: `cargo run -p rest-api -- --addr 127.0.0.1:9000`.
-
-A `POST /people` body over 1 MiB is rejected with `413`, and each request is logged on stderr.
+Use `--addr` to listen elsewhere: `--addr 0.0.0.0:8000` listens on every network interface, so keep the token secret
+then. Requests without the right token get `401`. A `POST /people` body over 8 KiB is rejected with `413`, and once
+1000 people are stored it is rejected with `507` until some are deleted. Each request is logged on stderr.
 
 Slow and idle clients are cut off: a connection whose request headers aren't complete within 5 seconds (also when it
 sends nothing at all, and also on a keep-alive connection that already served a request) is closed, a request body that
