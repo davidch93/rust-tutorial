@@ -28,6 +28,11 @@ cargo run -p todo -- remove 2
 cargo run -p todo -- --file other.json list
 ```
 
+The list is never lost or mixed up. A save writes a temporary file and renames it over the list, so the file is always
+the old list or the new one, whole (a `--file` that is a symbolic link stays one). Commands that change the list wait
+for each other with a lock on `<file>.lock`; `list` doesn't wait. The next id is kept in `<file>.next`, so an id is never
+given to a second item, also after the highest item is removed. Keep these two files next to the list.
+
 ## rest-api
 
 The people API of `rest-api` in [go-tutorial](https://github.com/davidch93/go-tutorial), on `axum` and `tokio`, with
