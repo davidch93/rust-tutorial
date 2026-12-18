@@ -32,7 +32,7 @@ use tower::ServiceExt;
 /// The largest request body `POST /people` accepts.
 pub const MAX_BODY_BYTES: usize = 8 << 10;
 
-/// The most people the store holds, so POSTs cannot fill the memory.
+/// The most people `Store::create` lets the store hold, so POSTs cannot fill the memory. `Store::with` does not check it.
 pub const MAX_PEOPLE: usize = 1000;
 
 /// How long requests in flight get to finish on shutdown.
@@ -92,6 +92,7 @@ impl Default for Store {
 }
 
 impl Store {
+    /// A store with `people`, however many; only `create` enforces `MAX_PEOPLE`.
     pub fn with(people: Vec<Person>) -> Store {
         Store {
             people: Arc::new(RwLock::new(people)),
@@ -235,7 +236,10 @@ async fn require_token(State(token): State<Arc<str>>, request: Request, next: Ne
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(|value| value.split_once(' '))
+        // The scheme name is case-insensitive.
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, given)| given);
     match given {
         Some(given) if same_token(given.as_bytes(), token.as_bytes()) => next.run(request).await,
         _ => {
@@ -909,7 +913,9 @@ mod tests {
             .unwrap();
         tokio::time::sleep(pause).await;
         stream
-            .write_all(b"Host: x\r\nAuthorization: Bearer t\r\n\r\n").await.unwrap();
+            .write_all(b"Host: x\r\nAuthorization: Bearer t\r\n\r\n")
+            .await
+            .unwrap();
         assert!(read_response(&mut stream).await.starts_with("HTTP/1.1 200"));
         // Waiting between requests, then a body in two parts.
         tokio::time::sleep(pause * 2).await;
