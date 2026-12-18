@@ -8,13 +8,20 @@ use tokio::net::TcpListener;
 #[command(name = "rest-api", version)]
 struct Args {
     /// Address to listen on.
-    #[arg(long, default_value = "0.0.0.0:8000")]
+    #[arg(long, default_value = "127.0.0.1:8000")]
     addr: String,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    let token = match std::env::var("REST_API_TOKEN") {
+        Ok(token) if !token.is_empty() => token,
+        _ => {
+            eprintln!("REST_API_TOKEN must be set to the token clients send as a Bearer token");
+            return ExitCode::FAILURE;
+        }
+    };
     let listener = match TcpListener::bind(&args.addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -26,7 +33,7 @@ async fn main() -> ExitCode {
         Ok(addr) => eprintln!("listening on {addr}"),
         Err(e) => eprintln!("listening on {}: {e}", args.addr),
     }
-    let app = rest_api::app(rest_api::Store::default());
+    let app = rest_api::app(rest_api::Store::default(), &token);
     match rest_api::serve(
         listener,
         app,
