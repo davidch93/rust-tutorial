@@ -32,6 +32,7 @@ async fn main() -> ExitCode {
         app,
         rest_api::shutdown_signal(),
         rest_api::SHUTDOWN_GRACE,
+        rest_api::Timeouts::default(),
     )
     .await
     {

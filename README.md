@@ -49,9 +49,16 @@ curl -X DELETE localhost:8000/people/4
 
 Use `--addr` to listen elsewhere: `cargo run -p rest-api -- --addr 127.0.0.1:9000`.
 
-A `POST /people` body over 1 MiB is rejected with `413`, and each request is logged on stderr. On `Ctrl+C` or `SIGTERM`
-the server stops accepting connections, lets requests in flight finish (up to 10 seconds) and exits with 0. Data resets
-when the server restarts.
+A `POST /people` body over 1 MiB is rejected with `413`, and each request is logged on stderr.
+
+Slow and idle clients are cut off: a connection whose request headers aren't complete within 5 seconds (also when it
+sends nothing at all, and also on a keep-alive connection that already served a request) is closed, a request body that
+isn't complete within 10 seconds of its headers gets `408` and the connection is closed, and a keep-alive connection
+that waits 60 seconds for its next request is closed. The three limits are the `Timeouts` that `serve` takes. The
+server speaks HTTP/1.1 only.
+
+On `Ctrl+C` or `SIGTERM` the server stops accepting connections, lets requests in flight finish (up to 10 seconds),
+closes idle keep-alive connections and exits with 0. Data resets when the server restarts.
 
 ## Checks
 
@@ -60,4 +67,3 @@ Actions). Downloads stay in the `tutorial-cache` Docker volume.
 
 ```sh
 ./check
-```
