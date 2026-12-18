@@ -86,3 +86,71 @@ fn bad_usage_exits_2() {
     assert_eq!(f.todo(&["frobnicate"]).status.code(), Some(2));
     assert_eq!(f.todo(&["add"]).status.code(), Some(2));
 }
+
+#[test]
+fn twenty_adds_at_once_are_all_kept_with_different_ids() {
+    let f = Fixture::new("parallel");
+    let children: Vec<_> = (0..20)
+        .map(|n| {
+            Command::new(env!("CARGO_BIN_EXE_todo"))
+                .args(["add", &format!("item {n}")])
+                .current_dir(&f.dir)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut ids: Vec<String> = children
+        .into_iter()
+        .map(|c| {
+            let output = c.wait_with_output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 20);
+    assert_eq!(f.stdout(&["list"]).lines().count(), 20);
+}
+
+#[test]
+fn ids_are_not_used_again_after_removing_the_highest() {
+    let f = Fixture::new("reuse");
+    f.stdout(&["add", "a"]);
+    f.stdout(&["add", "b"]);
+    f.stdout(&["remove", "2"]);
+    assert_eq!(f.stdout(&["add", "c"]), "added 3\n");
+}
+
+#[test]
+fn a_file_from_the_old_version_keeps_its_items() {
+    let f = Fixture::new("old");
+    std::fs::write(
+        f.dir.join("todo.json"),
+        r#"[{"id":7,"title":"old","done":true}]"#,
+    )
+    .unwrap();
+    assert_eq!(f.stdout(&["add", "new"]), "added 8\n");
+    assert_eq!(f.stdout(&["list"]), "7 [x] old\n8 [ ] new\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_and_permissions_are_kept() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new("link");
+    let real = f.dir.join("real.json");
+    std::fs::write(&real, "[]").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&real, f.dir.join("link.json")).unwrap();
+    f.stdout(&["--file", "link.json", "add", "x"]);
+    assert!(
+        std::fs::symlink_metadata(f.dir.join("link.json"))
+            .unwrap()
+            .is_symlink()
+    );
+    let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&real).unwrap().contains("\"x\""));
+}
