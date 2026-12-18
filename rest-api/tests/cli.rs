@@ -17,10 +17,11 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();
-        BufReader::new(child.stderr.as_mut().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        stderr.read_line(&mut line).unwrap();
+        // Keep reading the request log, so a full pipe never blocks the server.
+        std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
         let addr = line
             .trim()
             .strip_prefix("listening on ")
@@ -36,6 +37,13 @@ impl Server {
 
     /// Like `request`, with the given `Authorization` header value (empty sends none).
     fn request_with(&self, method: &str, path: &str, body: &str, auth: &str) -> (u16, String) {
+        let (head, body) = self.raw(method, path, body, auth);
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, body)
+    }
+
+    /// Like `request_with`, and returns the response head instead of the status code.
+    fn raw(&self, method: &str, path: &str, body: &str, auth: &str) -> (String, String) {
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         let auth = if auth.is_empty() {
             String::new()
@@ -50,8 +58,7 @@ impl Server {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        (status, body.to_string())
+        (head.to_string(), body.to_string())
     }
 
     fn json(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
@@ -125,8 +132,35 @@ fn rejects_bad_bodies() {
         server.request("POST", "/people", r#"{"firstname":"x"}"#),
         (400, "id is required\n".to_string())
     );
-    let big = format!(r#"{{"id":"9","firstname":"{}"}}"#, "a".repeat(16 << 10));
-    assert_eq!(server.request("POST", "/people", &big).0, 413);
+}
+
+/// A valid person body of exactly `len` bytes.
+fn body_of_len(id: &str, len: usize) -> String {
+    let empty = format!(r#"{{"id":"{id}","firstname":""}}"#);
+    let body = format!(
+        r#"{{"id":"{id}","firstname":"{}"}}"#,
+        "a".repeat(len - empty.len())
+    );
+    assert_eq!(body.len(), len);
+    body
+}
+
+#[test]
+fn the_body_limit_is_8_kib() {
+    let server = Server::start();
+    let limit = 8 << 10;
+    assert_eq!(
+        server
+            .request("POST", "/people", &body_of_len("8", limit))
+            .0,
+        201
+    );
+    assert_eq!(
+        server
+            .request("POST", "/people", &body_of_len("9", limit + 1))
+            .0,
+        413
+    );
 }
 
 #[test]
@@ -173,17 +207,62 @@ fn requests_without_the_right_token_get_401() {
 }
 
 #[test]
-fn starting_without_a_token_exits_1() {
+fn a_401_asks_for_a_bearer_token() {
+    let server = Server::start();
+    let (head, _) = server.raw("GET", "/people", "", "");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(
+        head.to_lowercase().contains("www-authenticate: bearer"),
+        "{head}"
+    );
+}
+
+#[test]
+fn the_scheme_name_is_case_insensitive() {
+    let server = Server::start();
+    for scheme in ["bearer", "BEARER"] {
+        let auth = format!("{scheme} {TOKEN}");
+        assert_eq!(server.request_with("GET", "/people", "", &auth).0, 200);
+    }
+}
+
+#[test]
+fn starting_without_a_usable_token_exits_1() {
+    // Missing, empty, with a space, with a trailing newline and not ASCII.
+    for token in [
+        None,
+        Some(""),
+        Some("a b"),
+        Some("secret\n"),
+        Some("pässword"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rest-api"));
+        command.args(["--addr", "127.0.0.1:0"]);
+        match token {
+            Some(token) => command.env("REST_API_TOKEN", token),
+            None => command.env_remove("REST_API_TOKEN"),
+        };
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "token {token:?}");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("REST_API_TOKEN"),
+            "token {token:?}"
+        );
+    }
+}
+
+#[test]
+fn listens_on_the_loopback_address_by_default() {
     let output = Command::new(env!("CARGO_BIN_EXE_rest-api"))
-        .args(["--addr", "127.0.0.1:0"])
-        .env_remove("REST_API_TOKEN")
+        .arg("--help")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
     assert!(
-        String::from_utf8(output.stderr)
+        String::from_utf8(output.stdout)
             .unwrap()
-            .contains("REST_API_TOKEN")
+            .contains("[default: 127.0.0.1:8000]")
     );
 }
 

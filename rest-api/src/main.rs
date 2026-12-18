@@ -16,9 +16,13 @@ struct Args {
 async fn main() -> ExitCode {
     let args = Args::parse();
     let token = match std::env::var("REST_API_TOKEN") {
-        Ok(token) if !token.is_empty() => token,
+        // A client can only send a token made of visible ASCII, without spaces.
+        Ok(token) if !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) => token,
         _ => {
-            eprintln!("REST_API_TOKEN must be set to the token clients send as a Bearer token");
+            eprintln!(
+                "REST_API_TOKEN must be set to the token clients send as a Bearer token, \
+                 using visible ASCII characters without spaces"
+            );
             return ExitCode::FAILURE;
         }
     };
