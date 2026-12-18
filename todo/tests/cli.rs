@@ -154,3 +154,94 @@ fn symlink_and_permissions_are_kept() {
     assert_eq!(mode & 0o777, 0o600);
     assert!(std::fs::read_to_string(&real).unwrap().contains("\"x\""));
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_and_dangling_links_are_followed() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new("rel");
+    std::fs::create_dir_all(f.dir.join("data")).unwrap();
+    std::fs::create_dir_all(f.dir.join("links")).unwrap();
+    // A relative link in another directory, to a file that doesn't exist yet.
+    symlink("../data/real.json", f.dir.join("links/link.json")).unwrap();
+    assert_eq!(
+        f.stdout(&["--file", "links/link.json", "add", "x"]),
+        "added 1\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(f.dir.join("links/link.json"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(f.stdout(&["--file", "data/real.json", "list"]), "1 [ ] x\n");
+    assert!(f.dir.join("data/real.json.lock").exists());
+    assert!(f.dir.join("data/real.json.next").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_stays_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("readonly");
+    f.stdout(&["add", "a"]);
+    let path = f.dir.join("todo.json");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let output = f.todo(&["add", "b"]);
+    if output.status.success() {
+        // Running as a user that can write anything, such as root: nothing to check.
+        return;
+    }
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+fn list_does_not_wait_for_the_lock() {
+    let f = Fixture::new("nowait");
+    f.stdout(&["add", "a"]);
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(f.dir.join("todo.json.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_todo"))
+        .arg("list")
+        .current_dir(&f.dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut finished = false;
+    for _ in 0..100 {
+        if child.try_wait().unwrap().is_some() {
+            finished = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !finished {
+        child.kill().unwrap();
+    }
+    child.wait().unwrap();
+    assert!(finished, "list waited for the lock");
+}
+
+#[test]
+fn a_broken_next_id_does_not_stop_list() {
+    let f = Fixture::new("badnext");
+    f.stdout(&["add", "a"]);
+    std::fs::write(f.dir.join("todo.json.next"), "oops").unwrap();
+    assert_eq!(f.stdout(&["list"]), "1 [ ] a\n");
+    assert_eq!(f.todo(&["add", "b"]).status.code(), Some(1));
+}
+
+#[test]
+fn unknown_id_in_a_missing_directory_says_so() {
+    let f = Fixture::new("nodir");
+    let output = f.todo(&["--file", "missing/todo.json", "done", "5"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "todo: no item with id 5\n"
+    );
+}
