@@ -60,9 +60,11 @@ curl -H "$auth" -X POST localhost:8000/people -d '{"id":"4","firstname":"Jane","
 curl -H "$auth" -X DELETE localhost:8000/people/4
 ```
 
-Use `--addr` to listen elsewhere: `--addr 0.0.0.0:8000` listens on every network interface, so keep the token secret
-then. Requests without the right token get `401`. A `POST /people` body over 8 KiB is rejected with `413`, and once
-1000 people are stored it is rejected with `507` until some are deleted. Each request is logged on stderr.
+Use `--addr` to listen elsewhere: `--addr 0.0.0.0:8000` listens on every network interface. The server speaks plain
+HTTP, so the token travels in clear text: only do that on a network you trust, or behind something that adds TLS.
+The token may use visible ASCII characters only, without spaces. Requests without the right token get `401`. A
+`POST /people` body over 8 KiB is rejected with `413`, and once 1000 people are stored a new person is rejected with
+`507` until some are deleted. Each request is logged on stderr.
 
 Slow and idle clients are cut off: a connection whose request headers aren't complete within 5 seconds (also when it
 sends nothing at all, and also on a keep-alive connection that already served a request) is closed, a request body that
