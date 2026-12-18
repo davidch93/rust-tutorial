@@ -71,3 +71,29 @@ fn unreadable_file_exits_1_but_the_others_are_counted() {
     assert!(stdout.contains("      1       3       6 "));
     assert!(stdout.ends_with("total\n"));
 }
+
+#[test]
+fn dash_reads_stdin() {
+    let mut child = bin()
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"a b c\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "      1       3       6 -\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_name_that_is_not_utf8_does_not_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::OsStr::from_bytes(b"/nonexistent/\xff");
+    let output = bin().arg(name).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
