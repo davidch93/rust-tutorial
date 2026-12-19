@@ -50,12 +50,72 @@ pub fn count(mut reader: impl Read) -> io::Result<Counts> {
     Ok(counts)
 }
 
-/// Formats one output line: right-aligned numbers, then the name if there is one.
-pub fn format_line(counts: Counts, name: Option<&str>) -> String {
-    let mut line = format!(
-        "{:>7} {:>7} {:>7}",
-        counts.lines, counts.words, counts.bytes
-    );
+/// Which numbers to print. Always printed in the order lines, words, bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub lines: bool,
+    pub words: bool,
+    pub bytes: bool,
+}
+
+impl Default for Selection {
+    /// Without any flag, everything is printed.
+    fn default() -> Self {
+        Selection {
+            lines: true,
+            words: true,
+            bytes: true,
+        }
+    }
+}
+
+/// Splits the command line into the selected counts and the file names.
+/// `-l`, `-w` and `-c` can be combined (`-lw`), `--` ends the flags, and `-` alone is a file name (stdin).
+pub fn parse_args(args: &[OsString]) -> Result<(Selection, Vec<OsString>), String> {
+    let none = Selection {
+        lines: false,
+        words: false,
+        bytes: false,
+    };
+    let mut selection = none;
+    let mut files = Vec::new();
+    let mut flags_done = false;
+    for arg in args {
+        let bytes = arg.as_encoded_bytes();
+        if flags_done || bytes.len() < 2 || bytes[0] != b'-' {
+            files.push(arg.clone());
+        } else if bytes == b"--" {
+            flags_done = true;
+        } else {
+            for &flag in &bytes[1..] {
+                match flag {
+                    b'l' => selection.lines = true,
+                    b'w' => selection.words = true,
+                    b'c' => selection.bytes = true,
+                    _ => return Err(format!("unknown option: {}", arg.to_string_lossy())),
+                }
+            }
+        }
+    }
+    if selection == none {
+        selection = Selection::default();
+    }
+    Ok((selection, files))
+}
+
+/// Formats one output line: the selected right-aligned numbers, then the name if there is one.
+pub fn format_line(counts: Counts, selection: Selection, name: Option<&str>) -> String {
+    let mut columns = Vec::new();
+    if selection.lines {
+        columns.push(format!("{:>7}", counts.lines));
+    }
+    if selection.words {
+        columns.push(format!("{:>7}", counts.words));
+    }
+    if selection.bytes {
+        columns.push(format!("{:>7}", counts.bytes));
+    }
+    let mut line = columns.join(" ");
     if let Some(name) = name {
         line.push(' ');
         line.push_str(name);
@@ -67,13 +127,14 @@ pub fn format_line(counts: Counts, name: Option<&str>) -> String {
 /// A file that can't be read is reported to `err` and the others are still counted.
 /// Returns the exit code: 0, or 1 if any file failed.
 pub fn run(
+    selection: Selection,
     files: &[OsString],
     mut stdin: impl Read,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<i32> {
     if files.is_empty() {
-        writeln!(out, "{}", format_line(count(&mut stdin)?, None))?;
+        writeln!(out, "{}", format_line(count(&mut stdin)?, selection, None))?;
         return Ok(0);
     }
     let mut total = Counts::default();
@@ -87,7 +148,7 @@ pub fn run(
         };
         match result {
             Ok(counts) => {
-                writeln!(out, "{}", format_line(counts, Some(&shown)))?;
+                writeln!(out, "{}", format_line(counts, selection, Some(&shown)))?;
                 total += counts;
             }
             Err(e) => {
@@ -97,7 +158,7 @@ pub fn run(
         }
     }
     if files.len() > 1 {
-        writeln!(out, "{}", format_line(total, Some("total")))?;
+        writeln!(out, "{}", format_line(total, selection, Some("total")))?;
     }
     Ok(code)
 }
@@ -132,7 +193,14 @@ mod tests {
     #[test]
     fn dash_reads_stdin() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&[OsString::from("-")], &b"a b\n"[..], &mut out, &mut err).unwrap();
+        let code = run(
+            Selection::default(),
+            &[OsString::from("-")],
+            &b"a b\n"[..],
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
         assert_eq!(code, 0);
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -159,6 +227,54 @@ mod tests {
         assert_eq!(count(text.as_bytes()).unwrap().words, 1);
     }
 
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn no_flag_selects_everything() {
+        let (selection, files) = parse_args(&args(&["a"])).unwrap();
+        assert_eq!(selection, Selection::default());
+        assert_eq!(files, args(&["a"]));
+    }
+
+    #[test]
+    fn flags_can_be_combined_and_repeated() {
+        let (selection, _) = parse_args(&args(&["-cl", "-l"])).unwrap();
+        assert_eq!(
+            selection,
+            Selection {
+                lines: true,
+                words: false,
+                bytes: true
+            }
+        );
+    }
+
+    #[test]
+    fn dash_and_after_double_dash_are_files() {
+        let (selection, files) = parse_args(&args(&["-w", "-", "--", "-l"])).unwrap();
+        assert!(selection.words && !selection.lines);
+        assert_eq!(files, args(&["-", "-l"]));
+    }
+
+    #[test]
+    fn unknown_flag_is_an_error() {
+        assert!(parse_args(&args(&["-lx"])).is_err());
+        assert!(parse_args(&args(&["--lines"])).is_err());
+    }
+
+    #[test]
+    fn selection_keeps_the_order_lines_words_bytes() {
+        let counts = Counts {
+            lines: 1,
+            words: 2,
+            bytes: 3,
+        };
+        let selection = parse_args(&args(&["-cl"])).unwrap().0;
+        assert_eq!(format_line(counts, selection, None), "      1       3");
+    }
+
     #[test]
     fn formats_with_and_without_name() {
         let counts = Counts {
@@ -166,14 +282,20 @@ mod tests {
             words: 2,
             bytes: 3,
         };
-        assert_eq!(format_line(counts, None), "      1       2       3");
-        assert_eq!(format_line(counts, Some("f")), "      1       2       3 f");
+        assert_eq!(
+            format_line(counts, Selection::default(), None),
+            "      1       2       3"
+        );
+        assert_eq!(
+            format_line(counts, Selection::default(), Some("f")),
+            "      1       2       3 f"
+        );
     }
 
     #[test]
     fn run_reads_stdin_when_no_files() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&[], &b"a b\n"[..], &mut out, &mut err).unwrap();
+        let code = run(Selection::default(), &[], &b"a b\n"[..], &mut out, &mut err).unwrap();
         assert_eq!(code, 0);
         assert_eq!(String::from_utf8(out).unwrap(), "      1       2       4\n");
         assert!(err.is_empty());
@@ -190,7 +312,7 @@ mod tests {
             good.clone().into_os_string(),
         ];
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&files, &b""[..], &mut out, &mut err).unwrap();
+        let code = run(Selection::default(), &files, &b""[..], &mut out, &mut err).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(code, 1);
         assert!(
