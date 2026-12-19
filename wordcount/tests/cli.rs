@@ -97,3 +97,44 @@ fn file_name_that_is_not_utf8_does_not_panic() {
     let output = bin().arg(name).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
 }
+
+#[test]
+fn flags_pick_and_order_the_numbers() {
+    let a = temp_file("flags.txt", "a b\nc\n");
+    let output = bin().arg("-cl").arg(&a).output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("      2       6 ")
+    );
+    let output = bin().arg("-w").arg("-l").arg(&a).output().unwrap();
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("      2       3 ")
+    );
+}
+
+#[test]
+fn unknown_flag_is_an_error() {
+    let output = bin().arg("-x").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("-x"));
+}
+
+#[test]
+fn double_dash_reaches_a_file_starting_with_a_dash() {
+    let a = temp_file("-dashed.txt", "a\n");
+    let dir = a.parent().unwrap();
+    let output = bin()
+        .current_dir(dir)
+        .args(["-c", "--", "-dashed.txt"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "      2 -dashed.txt\n"
+    );
+}
