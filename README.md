@@ -9,8 +9,13 @@ Counts the lines, words and bytes of the files given, or of stdin when none is g
 more than one file. A file that can't be read is reported on stderr and makes the exit code 1, and the other files are
 still counted.
 
+The flags `-l`, `-w` and `-c` print only the lines, words or bytes. They can be combined, also as `-lw`, and the numbers
+always come in the order lines, words, bytes. Without a flag all three are printed. `-` reads stdin, `--` ends the
+flags (so `-- -file` reaches a file whose name starts with a dash), and an unknown flag is an error (exit code 2).
+
 ```sh
 cargo run -p wordcount -- README.md AGENTS.md
+cargo run -p wordcount -- -lw README.md
 echo "one two three" | cargo run -p wordcount
 ```
 
